@@ -1,0 +1,936 @@
+#!/usr/bin/env bash
+# enrollee: throwaway Linux VMs with a TPM, for testing certificate enrollment.
+#
+# One directory per instance under instances/, holding its settings, disk,
+# TPM state and SSH key. Base images are cached under cache/.
+#
+# Written to run on bash 3.2 (the macOS default) as well as current bash.
+
+set -euo pipefail
+
+PROG=enrollee
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+DATA=${ENROLLEE_HOME:-$ROOT}
+INSTANCES=$DATA/instances
+CACHE=$DATA/cache
+GUEST_SRC=$ROOT/guest
+
+NAME_RE='^[a-z0-9][a-z0-9-]{0,30}$'
+# The host TPM handed to a guest by --tpm passthrough. The pattern keeps
+# commas and spaces out of the QEMU option the path ends up in.
+DEFAULT_TPM_DEVICE=/dev/tpmrm0
+TPM_DEVICE_RE='^/dev/[A-Za-z0-9_][A-Za-z0-9_/-]*$'
+URL_RE='^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/%-]*)?$'
+
+# Settings, filled by load_settings from an instance's settings.env.
+S_IMAGE='' S_TPM='' S_TPM_DEVICE='' S_CPUS='' S_MEMORY_MB='' S_DISK_GB='' S_SSH_PORT=''
+S_GUEST_USER='' S_CA_URLS='' S_CA_ROOT_FILE='' S_SETUP_SCRIPT=''
+
+# Host facts, filled by host_checks.
+QEMU_BIN='' ACCEL='' FW_CODE='' FW_VARS='' SEED_TOOL=''
+REPORT='' PROBLEMS=0
+
+die() {
+  printf '%s: %s\n' "$PROG" "$*" >&2
+  exit 1
+}
+note() { printf '%s\n' "$*" >&2; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+usage() {
+  cat <<EOF
+Usage: $PROG <command> [arguments]
+
+  doctor                      Check this host for everything the tool needs.
+  create NAME [options]       Build a new instance (does not start it).
+      --tpm swtpm|passthrough|none
+                                TPM in the guest (default: swtpm)
+      --tpm-device PATH         The host TPM to hand over with --tpm passthrough
+                                (default: $DEFAULT_TPM_DEVICE)
+      --ca-url URL              A CA address for the preflight check (repeatable)
+      --ca-root FILE            PEM root certificate(s) to trust in the guest
+      --cpus N                  (default: 2)
+      --memory MB               (default: 2048)
+      --setup FILE              A script of yours, run as root at the end of first-boot setup
+      --disk GB                 (default: 20)
+  start NAME [--no-wait]      Boot it and wait until first-boot setup is done.
+  stop NAME [--force]         Shut it down. --force cuts the power.
+  ssh NAME [command...]       Open a shell, or run a command, in the guest.
+  ssh-config NAME             Print an ssh_config block for the instance.
+  preflight NAME              Run the readiness checks inside the guest.
+  list                        Show all instances.
+  snapshot NAME SNAPSHOT      Save disk, software TPM and firmware state (instance stopped).
+  restore NAME SNAPSHOT       Put a saved state back (instance stopped).
+  snapshots NAME              List saved states.
+  destroy NAME [--yes]        Delete the instance and everything in it.
+
+Instances live in $INSTANCES
+EOF
+}
+
+# ---------------------------------------------------------------- host
+
+host_arch() {
+  case $(uname -m) in
+    x86_64 | amd64) echo x86_64 ;;
+    arm64 | aarch64) echo aarch64 ;;
+    *) die "unsupported host architecture: $(uname -m)" ;;
+  esac
+}
+
+sha256_of() {
+  if have sha256sum; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+report() { # status label detail
+  REPORT+=$(printf '  %-8s %-20s %s' "$1" "$2" "$3")$'\n'
+  case $1 in
+    ok | note) ;;
+    *) PROBLEMS=$((PROBLEMS + 1)) ;;
+  esac
+}
+
+# The kernel's name for the chip behind a TPM device node: tpm0 for both
+# /dev/tpm0 and /dev/tpmrm0.
+tpm_chip_of() { # device
+  local base=${1##*/}
+  echo "tpm${base##*[!0-9]}"
+}
+
+# Prints why DEVICE cannot be handed to a guest, or nothing if it can.
+# Looks at the device node and sysfs only; it sends the TPM no command.
+passthrough_problem() { # device
+  local dev=$1 major out
+  if [ "$(uname -s)" != Linux ]; then
+    echo "TPM passthrough needs a Linux host"
+    return 0
+  fi
+  if [ ! -c "$dev" ]; then
+    echo "$dev is not a device on this host; passthrough needs a TPM 2.0"
+    return 0
+  fi
+  if [ ! -r "$dev" ] || [ ! -w "$dev" ]; then
+    echo "this user cannot open $dev (its owner and group: ls -l $dev)"
+    return 0
+  fi
+  major=$(cat "/sys/class/tpm/$(tpm_chip_of "$dev")/tpm_version_major" 2>/dev/null || true)
+  if [ -n "$major" ] && [ "$major" != 2 ]; then
+    echo "$dev is a TPM version $major; the guest's tools need TPM 2.0"
+    return 0
+  fi
+  if [ -n "$QEMU_BIN" ] && have "$QEMU_BIN"; then
+    out=$("$QEMU_BIN" -tpmdev help 2>&1 || true)
+    case $out in
+      *passthrough*) ;;
+      *) echo "$QEMU_BIN was built without the passthrough TPM backend" ;;
+    esac
+  fi
+}
+
+find_firmware() {
+  local arch=$1 share pair code vars
+  if [ -n "${ENROLLEE_UEFI_CODE:-}" ] || [ -n "${ENROLLEE_UEFI_VARS:-}" ]; then
+    FW_CODE=${ENROLLEE_UEFI_CODE:-} FW_VARS=${ENROLLEE_UEFI_VARS:-}
+    [ -r "$FW_CODE" ] && [ -r "$FW_VARS" ]
+    return
+  fi
+  # QEMU ships its own firmware builds next to the binary on some installs.
+  share=$(dirname "$(dirname "$(command -v "$QEMU_BIN")")")/share/qemu
+  if [ "$arch" = x86_64 ]; then
+    set -- \
+      "$share/edk2-x86_64-code.fd|$share/edk2-i386-vars.fd" \
+      "/usr/share/OVMF/OVMF_CODE_4M.fd|/usr/share/OVMF/OVMF_VARS_4M.fd" \
+      "/usr/share/OVMF/OVMF_CODE.fd|/usr/share/OVMF/OVMF_VARS.fd" \
+      "/usr/share/edk2/ovmf/OVMF_CODE.fd|/usr/share/edk2/ovmf/OVMF_VARS.fd" \
+      "/usr/share/edk2/x64/OVMF_CODE.4m.fd|/usr/share/edk2/x64/OVMF_VARS.4m.fd"
+  else
+    set -- \
+      "$share/edk2-aarch64-code.fd|$share/edk2-arm-vars.fd" \
+      "/usr/share/AAVMF/AAVMF_CODE.fd|/usr/share/AAVMF/AAVMF_VARS.fd"
+  fi
+  for pair in "$@"; do
+    code=${pair%%|*} vars=${pair#*|}
+    if [ -r "$code" ] && [ -r "$vars" ]; then
+      FW_CODE=$code FW_VARS=$vars
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Checks everything the host must provide and records the result in REPORT
+# and PROBLEMS. Arguments: the TPM mode the caller is about to use and, for
+# passthrough, the host TPM device.
+host_checks() {
+  local tpm=${1:-swtpm} tpm_dev=${2:-} arch out c
+  arch=$(host_arch)
+  REPORT='' PROBLEMS=0
+
+  QEMU_BIN=qemu-system-$arch
+  if ! have "$QEMU_BIN"; then
+    report MISSING "$QEMU_BIN" "not on PATH; install QEMU"
+  elif ! out=$("$QEMU_BIN" --version 2>&1); then
+    report BROKEN "$QEMU_BIN" "installed but does not run: ${out%%$'\n'*}"
+  else
+    report ok "$QEMU_BIN" "${out%%$'\n'*}"
+    if find_firmware "$arch"; then
+      report ok "UEFI firmware" "$FW_CODE"
+    elif [ -n "${ENROLLEE_UEFI_CODE:-}${ENROLLEE_UEFI_VARS:-}" ]; then
+      report MISSING "UEFI firmware" "ENROLLEE_UEFI_CODE and ENROLLEE_UEFI_VARS must both name readable files"
+    else
+      report MISSING "UEFI firmware" "no OVMF/edk2 image found; install it, or set ENROLLEE_UEFI_CODE and ENROLLEE_UEFI_VARS"
+    fi
+  fi
+  if have qemu-img; then
+    report ok qemu-img "$(command -v qemu-img)"
+  else
+    report MISSING qemu-img "not on PATH; it comes with QEMU"
+  fi
+
+  case $(uname -s) in
+    Linux)
+      if [ -n "${ENROLLEE_ACCEL:-}" ]; then
+        ACCEL=$ENROLLEE_ACCEL
+        report ok acceleration "$ACCEL (from ENROLLEE_ACCEL)"
+      elif [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+        ACCEL=kvm
+        report ok acceleration kvm
+      elif [ -e /dev/kvm ]; then
+        report MISSING acceleration "/dev/kvm exists but this user cannot open it (usually: join group kvm)"
+      else
+        report MISSING acceleration "/dev/kvm not found; enable KVM, or set ENROLLEE_ACCEL=tcg to run slowly without it"
+      fi
+      ;;
+    Darwin)
+      ACCEL=${ENROLLEE_ACCEL:-hvf}
+      report ok acceleration "$ACCEL (macOS is untested)"
+      ;;
+    *)
+      report MISSING acceleration "unsupported host OS: $(uname -s)"
+      ;;
+  esac
+
+  if [ "$tpm" = swtpm ]; then
+    for c in swtpm swtpm_setup; do
+      if have "$c"; then
+        report ok "$c" "$(command -v "$c")"
+      else
+        report MISSING "$c" "not on PATH; install swtpm, or create the instance with --tpm none"
+      fi
+    done
+  fi
+  if [ "$tpm" = passthrough ]; then
+    out=$(passthrough_problem "$tpm_dev")
+    if [ -z "$out" ]; then
+      report ok "TPM passthrough" "$tpm_dev"
+    else
+      report MISSING "TPM passthrough" "$out"
+    fi
+  fi
+
+  SEED_TOOL=''
+  for c in xorriso genisoimage mkisofs cloud-localds; do
+    if have "$c"; then
+      SEED_TOOL=$c
+      break
+    fi
+  done
+  if [ -n "$SEED_TOOL" ]; then
+    report ok "seed disk tool" "$SEED_TOOL"
+  else
+    report MISSING "seed disk tool" "need one of: xorriso, genisoimage, mkisofs, cloud-localds"
+  fi
+
+  for c in ssh ssh-keygen curl base64; do
+    have "$c" || report MISSING "$c" "not on PATH"
+  done
+  if ! have sha256sum && ! have shasum; then
+    report MISSING sha256sum "need sha256sum or shasum to verify downloads"
+  fi
+
+  case $DATA in
+    *,*) report BROKEN "data directory" "path contains a comma, which QEMU cannot take: $DATA" ;;
+  esac
+}
+
+require_host() {
+  host_checks "$@"
+  if [ "$PROBLEMS" -gt 0 ]; then
+    note "$PROG: this host is missing something:"
+    printf '%s' "$REPORT" | grep -v -E '^  (ok|note) ' >&2
+    exit 1
+  fi
+}
+
+# ------------------------------------------------------------ settings
+
+load_settings() { # name
+  local file=$INSTANCES/$1/settings.env line key val
+  [ -f "$file" ] || die "no such instance: $1"
+  S_TPM_DEVICE=''
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in '' | '#'*) continue ;; esac
+    key=${line%%=*} val=${line#*=}
+    case $val in
+      \"*\") val=${val#\"} val=${val%\"} ;;
+      \'*\') val=${val#\'} val=${val%\'} ;;
+    esac
+    case $key in
+      IMAGE | TPM | TPM_DEVICE | CPUS | MEMORY_MB | DISK_GB | SSH_PORT | GUEST_USER | CA_URLS | CA_ROOT_FILE | SETUP_SCRIPT)
+        printf -v "S_$key" %s "$val"
+        ;;
+      *) die "$file: unknown setting '$key'" ;;
+    esac
+  done <"$file"
+  if ! is_number "$S_CPUS" || ! is_number "$S_MEMORY_MB" || ! is_number "$S_SSH_PORT"; then
+    die "$file: CPUS, MEMORY_MB and SSH_PORT must be numbers"
+  fi
+  case $S_TPM in
+    swtpm | none) ;;
+    passthrough) check_tpm_device "$S_TPM_DEVICE" "$file: TPM_DEVICE" ;;
+    *) die "$file: TPM must be swtpm, passthrough or none" ;;
+  esac
+}
+
+check_tpm_device() { # value label
+  [[ $1 =~ $TPM_DEVICE_RE ]] ||
+    die "$2 must be a device path under /dev, such as $DEFAULT_TPM_DEVICE: '$1'"
+}
+
+is_number() { [[ $1 =~ ^[0-9]+$ ]]; }
+
+abs_path() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }
+
+check_name() { # kind value
+  [[ $2 =~ $NAME_RE ]] ||
+    die "$1 name must be lowercase letters, digits and dashes, at most 31 characters: '$2'"
+}
+
+image_url() { # image arch
+  case "$1:$2" in
+    ubuntu-24.04:x86_64) echo https://cloud-images.ubuntu.com/releases/noble/release/ubuntu-24.04-server-cloudimg-amd64.img ;;
+    ubuntu-24.04:aarch64) echo https://cloud-images.ubuntu.com/releases/noble/release/ubuntu-24.04-server-cloudimg-arm64.img ;;
+    *) return 1 ;;
+  esac
+}
+
+# Downloads the base image if it is not cached and prints its file name.
+fetch_image() { # image
+  local url file want got
+  url=$(image_url "$1" "$(host_arch)") || die "unknown image: $1"
+  file=${url##*/}
+  if [ ! -f "$CACHE/$file" ]; then
+    mkdir -p "$CACHE"
+    note "Downloading $file (once; kept in $CACHE)"
+    curl -fL --progress-bar -o "$CACHE/$file.part" "$url" || die "download failed: $url"
+    want=$(curl -fsSL "${url%/*}/SHA256SUMS" |
+      awk -v f="$file" '{n = $2; sub(/^\*/, "", n)} n == f {print $1}') || want=''
+    got=$(sha256_of "$CACHE/$file.part")
+    if [ -z "$want" ] || [ "$want" != "$got" ]; then
+      rm -f "$CACHE/$file.part"
+      die "checksum of $file does not match the publisher's SHA256SUMS; download removed"
+    fi
+    mv "$CACHE/$file.part" "$CACHE/$file"
+  fi
+  echo "$file"
+}
+
+port_in_use() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+pick_port() {
+  local p claimed
+  claimed=$(cat "$INSTANCES"/*/settings.env 2>/dev/null | sed -n 's/^SSH_PORT=//p' | tr '\n' ' ' || true)
+  for ((p = 2222; p < 2322; p++)); do
+    case " $claimed " in *" $p "*) continue ;; esac
+    if port_in_use "$p"; then continue; fi
+    echo "$p"
+    return 0
+  done
+  die "no free SSH port between 2222 and 2321"
+}
+
+# ------------------------------------------------------------ instance
+
+pid_of() { # pidfile marker: prints the pid if it is alive and looks like ours
+  local pid cmd
+  [ -f "$1" ] || return 1
+  pid=$(tr -cd '0-9' <"$1")
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+  cmd=$(ps -p "$pid" -o command= 2>/dev/null) || return 1
+  case $cmd in *"$2"*) echo "$pid" ;; *) return 1 ;; esac
+}
+
+qemu_pid() { pid_of "$INSTANCES/$1/run/qemu.pid" "-name $PROG-$1 "; }
+swtpm_pid() { pid_of "$INSTANCES/$1/run/swtpm.pid" "$INSTANCES/$1/tpm"; }
+is_running() { qemu_pid "$1" >/dev/null; }
+
+# Prints the name of a running instance that has the chip behind DEVICE.
+passthrough_holder() { # device
+  local d n other
+  for d in "$INSTANCES"/*/; do
+    [ -f "$d/settings.env" ] || continue
+    grep -q '^TPM=passthrough$' "$d/settings.env" || continue
+    other=$(sed -n 's/^TPM_DEVICE=//p' "$d/settings.env")
+    [ "$(tpm_chip_of "$other")" = "$(tpm_chip_of "$1")" ] || continue
+    n=$(basename "$d")
+    if is_running "$n"; then
+      echo "$n"
+      return 0
+    fi
+  done
+  return 1
+}
+
+need_stopped() {
+  if is_running "$1"; then die "instance '$1' is running; stop it first ($PROG stop $1)"; fi
+}
+
+set_ssh_opts() { # name; needs settings loaded
+  local inst=$INSTANCES/$1
+  SSH_OPTS=(-F /dev/null -i "$inst/ssh_key" -p "$S_SSH_PORT"
+    -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new
+    -o "UserKnownHostsFile=$inst/known_hosts" -o LogLevel=ERROR
+    -o ServerAliveInterval=15)
+}
+
+ssh_quiet() { # name command...
+  local name=$1
+  shift
+  set_ssh_opts "$name"
+  ssh "${SSH_OPTS[@]}" -o BatchMode=yes -o ConnectTimeout=5 \
+    "$S_GUEST_USER@127.0.0.1" "$@" </dev/null
+}
+
+b64() { base64 <"$1" | tr -d '\n'; }
+
+# Writes user-data and meta-data into DIR/seed and builds DIR/seed.iso.
+build_seed() { # dir name
+  local dir=$1 name=$2 pubkey log=$1/seed.log
+  mkdir -p "$dir/seed"
+  pubkey=$(cat "$dir/ssh_key.pub")
+
+  printf "GUEST_USER='%s'\nTPM_MODE='%s'\nCA_URLS='%s'\n" \
+    "$S_GUEST_USER" "$S_TPM" "$S_CA_URLS" >"$dir/seed/guest.env"
+
+  cat >"$dir/seed/meta-data" <<EOF
+instance-id: $PROG-$name-$(date +%s)
+local-hostname: $name
+EOF
+
+  cat >"$dir/seed/user-data" <<EOF
+#cloud-config
+hostname: $name
+manage_etc_hosts: true
+ssh_pwauth: false
+users:
+  - name: $S_GUEST_USER
+    gecos: $PROG test user
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: true
+    ssh_authorized_keys:
+      - "$pubkey"
+package_update: true
+packages:
+  - tpm2-tools
+  - openssl
+  - curl
+  - jq
+  - bind9-dnsutils
+  - ca-certificates
+  - chrony
+write_files:
+  - path: /etc/$PROG/guest.env
+    permissions: "0644"
+    encoding: b64
+    content: $(b64 "$dir/seed/guest.env")
+  - path: /usr/local/bin/$PROG-preflight
+    permissions: "0755"
+    encoding: b64
+    content: $(b64 "$GUEST_SRC/preflight.sh")
+  - path: /usr/local/sbin/$PROG-provision
+    permissions: "0755"
+    encoding: b64
+    content: $(b64 "$GUEST_SRC/provision.sh")
+EOF
+  if [ -n "$S_CA_ROOT_FILE" ]; then
+    cat >>"$dir/seed/user-data" <<EOF
+  - path: /etc/$PROG/ca-roots.pem
+    permissions: "0644"
+    encoding: b64
+    content: $(b64 "$S_CA_ROOT_FILE")
+EOF
+  fi
+  if [ -f "$dir/setup.sh" ]; then
+    # Root-only in the guest: a setup script may carry a token.
+    cat >>"$dir/seed/user-data" <<EOF
+  - path: /usr/local/sbin/$PROG-setup
+    permissions: "0700"
+    encoding: b64
+    content: $(b64 "$dir/setup.sh")
+EOF
+  fi
+  cat >>"$dir/seed/user-data" <<EOF
+runcmd:
+  - [/usr/local/sbin/$PROG-provision]
+EOF
+
+  rm -f "$dir/seed.iso"
+  case $SEED_TOOL in
+    xorriso)
+      xorriso -as mkisofs -o "$dir/seed.iso" -V CIDATA -J -r \
+        "$dir/seed/user-data" "$dir/seed/meta-data" >"$log" 2>&1
+      ;;
+    genisoimage | mkisofs)
+      "$SEED_TOOL" -o "$dir/seed.iso" -V CIDATA -J -r \
+        "$dir/seed/user-data" "$dir/seed/meta-data" >"$log" 2>&1
+      ;;
+    cloud-localds)
+      cloud-localds "$dir/seed.iso" "$dir/seed/user-data" "$dir/seed/meta-data" >"$log" 2>&1
+      ;;
+  esac || {
+    cat "$log" >&2
+    die "could not build the cloud-init seed disk with $SEED_TOOL"
+  }
+}
+
+# ------------------------------------------------------------ commands
+
+cmd_doctor() {
+  local why
+  host_checks swtpm
+  # Passthrough is optional, so its absence is a note and not a problem.
+  why=$(passthrough_problem "$DEFAULT_TPM_DEVICE")
+  if [ -z "$why" ]; then
+    report note "TPM passthrough" "available on $DEFAULT_TPM_DEVICE (create --tpm passthrough)"
+  else
+    report note "TPM passthrough" "not available: $why"
+  fi
+  printf '%s' "$REPORT"
+  if [ "$PROBLEMS" -gt 0 ]; then
+    note ""
+    note "$PROBLEMS problem(s). Fix the lines not marked ok."
+    exit 1
+  fi
+  echo
+  echo "This host has everything $PROG needs."
+}
+
+STAGING=''
+cleanup_staging() {
+  if [ -n "$STAGING" ] && [ -d "$STAGING" ]; then rm -rf "$STAGING"; fi
+}
+
+cmd_create() {
+  [ $# -ge 1 ] || die "usage: $PROG create NAME [options]"
+  local name=$1 url image inst
+  shift
+  check_name instance "$name"
+  inst=$INSTANCES/$name
+  [ ! -e "$inst" ] || die "instance '$name' already exists"
+
+  S_IMAGE=ubuntu-24.04 S_TPM=swtpm S_TPM_DEVICE='' S_CPUS=2 S_MEMORY_MB=2048 S_DISK_GB=20
+  S_GUEST_USER=lab S_CA_URLS='' S_CA_ROOT_FILE='' S_SETUP_SCRIPT=''
+  while [ $# -gt 0 ]; do
+    [ $# -ge 2 ] || die "option $1 needs a value"
+    case $1 in
+      --tpm) S_TPM=$2 ;;
+      --tpm-device) S_TPM_DEVICE=$2 ;;
+      --ca-url)
+        [[ $2 =~ $URL_RE ]] || die "not a plain http(s) URL: $2"
+        S_CA_URLS=${S_CA_URLS:+$S_CA_URLS }$2
+        ;;
+      --ca-root) S_CA_ROOT_FILE=$2 ;;
+      --setup) S_SETUP_SCRIPT=$2 ;;
+      --cpus) S_CPUS=$2 ;;
+      --memory) S_MEMORY_MB=$2 ;;
+      --disk) S_DISK_GB=$2 ;;
+      *) die "unknown option: $1" ;;
+    esac
+    shift 2
+  done
+  case $S_TPM in
+    swtpm | none)
+      [ -z "$S_TPM_DEVICE" ] || die "--tpm-device only applies with --tpm passthrough"
+      ;;
+    passthrough)
+      S_TPM_DEVICE=${S_TPM_DEVICE:-$DEFAULT_TPM_DEVICE}
+      check_tpm_device "$S_TPM_DEVICE" --tpm-device
+      ;;
+    *) die "--tpm must be swtpm, passthrough or none" ;;
+  esac
+  if ! is_number "$S_CPUS" || ! is_number "$S_MEMORY_MB" || ! is_number "$S_DISK_GB"; then
+    die "--cpus, --memory and --disk take whole numbers"
+  fi
+  if [ -n "$S_CA_ROOT_FILE" ]; then
+    [ -r "$S_CA_ROOT_FILE" ] || die "cannot read --ca-root file: $S_CA_ROOT_FILE"
+    S_CA_ROOT_FILE=$(abs_path "$S_CA_ROOT_FILE")
+    grep -q 'BEGIN CERTIFICATE' "$S_CA_ROOT_FILE" ||
+      die "--ca-root file holds no PEM certificate: $S_CA_ROOT_FILE"
+    if grep -q 'PRIVATE KEY' "$S_CA_ROOT_FILE"; then
+      die "--ca-root file contains a private key; give only the certificate: $S_CA_ROOT_FILE"
+    fi
+  fi
+  if [ -n "$S_SETUP_SCRIPT" ]; then
+    [ -r "$S_SETUP_SCRIPT" ] || die "cannot read --setup file: $S_SETUP_SCRIPT"
+    [ "$(head -c 2 "$S_SETUP_SCRIPT")" = "#!" ] ||
+      die "--setup file must start with a #! line naming its interpreter: $S_SETUP_SCRIPT"
+    S_SETUP_SCRIPT=$(abs_path "$S_SETUP_SCRIPT")
+  fi
+
+  require_host "$S_TPM" "$S_TPM_DEVICE"
+  image=$(fetch_image "$S_IMAGE")
+  mkdir -p "$INSTANCES"
+  S_SSH_PORT=$(pick_port)
+
+  # Build in a staging directory so a failure leaves nothing half-made.
+  STAGING=$INSTANCES/.$name.creating
+  trap cleanup_staging EXIT
+  rm -rf "$STAGING"
+  mkdir -m 700 "$STAGING"
+
+  cat >"$STAGING/settings.env" <<EOF
+# $PROG instance settings: plain KEY=value lines, not shell.
+# CPUS, MEMORY_MB, SSH_PORT and TPM_DEVICE take effect at the next start.
+# The others describe how the instance was created; changing them later
+# has no effect on the guest.
+IMAGE=$S_IMAGE
+TPM=$S_TPM
+TPM_DEVICE=$S_TPM_DEVICE
+CPUS=$S_CPUS
+MEMORY_MB=$S_MEMORY_MB
+DISK_GB=$S_DISK_GB
+SSH_PORT=$S_SSH_PORT
+GUEST_USER=$S_GUEST_USER
+CA_URLS=$S_CA_URLS
+CA_ROOT_FILE=$S_CA_ROOT_FILE
+SETUP_SCRIPT=$S_SETUP_SCRIPT
+EOF
+
+  ssh-keygen -q -t ed25519 -N '' -C "$PROG-$name" -f "$STAGING/ssh_key"
+
+  # The disk is a thin layer over the cached image. The relative path keeps
+  # the instance valid if the whole data directory is moved.
+  (cd "$STAGING" && qemu-img create -q -f qcow2 -F qcow2 \
+    -b "../../cache/$image" disk.qcow2 "${S_DISK_GB}G") ||
+    die "could not create the instance disk"
+
+  if [ -n "$S_SETUP_SCRIPT" ]; then cat "$S_SETUP_SCRIPT" >"$STAGING/setup.sh"; fi
+
+  # Each instance gets its own copy of the firmware's variable store.
+  cat "$FW_VARS" >"$STAGING/uefi-vars.fd"
+
+  if [ "$S_TPM" = swtpm ]; then
+    mkdir -m 700 "$STAGING/tpm"
+    swtpm_setup --tpm2 --tpmstate "$STAGING/tpm" \
+      --create-ek-cert --create-platform-cert >"$STAGING/tpm-setup.log" 2>&1 || {
+      tail -n 20 "$STAGING/tpm-setup.log" >&2
+      die "swtpm_setup could not create the TPM state (output above)"
+    }
+  fi
+
+  build_seed "$STAGING" "$name"
+
+  mv "$STAGING" "$inst"
+  STAGING=''
+  echo "Created '$name' (TPM: $S_TPM, SSH port: $S_SSH_PORT)."
+  if [ "$S_TPM" = passthrough ]; then
+    cat >&2 <<EOF
+'$name' will be given this host's own TPM ($S_TPM_DEVICE) while it runs:
+  - Keys and NV data a test creates stay in the TPM. Restoring a snapshot
+    or destroying the instance does not remove them.
+  - Booting the guest adds its measurements to the host's PCRs, until the
+    host next reboots.
+  - Software in the guest can send the TPM any command a host user with
+    access to $S_TPM_DEVICE can, including one that clears it.
+EOF
+  fi
+  echo "Next: $PROG start $name"
+}
+
+cmd_start() {
+  [ $# -ge 1 ] || die "usage: $PROG start NAME [--no-wait]"
+  local name=$1 wait=yes inst arch sock rc i holder cancel
+  [ "${2:-}" != --no-wait ] || wait=no
+  check_name instance "$name"
+  load_settings "$name"
+  inst=$INSTANCES/$name
+  if is_running "$name"; then die "instance '$name' is already running"; fi
+  require_host "$S_TPM" "$S_TPM_DEVICE"
+  arch=$(host_arch)
+  if port_in_use "$S_SSH_PORT"; then
+    die "port $S_SSH_PORT is already in use; change SSH_PORT in $inst/settings.env"
+  fi
+
+  mkdir -p "$inst/run"
+  rm -f "$inst/run/qemu.pid" "$inst/run/swtpm.pid" "$inst/run/swtpm.sock"
+
+  local machine cpu tpmdev
+  if [ "$arch" = x86_64 ]; then
+    machine=q35 tpmdev=tpm-tis
+  else
+    machine=virt tpmdev=tpm-tis-device
+  fi
+  if [ "$ACCEL" = tcg ]; then cpu=max; else cpu=host; fi
+
+  local args=(
+    -name "$PROG-$name"
+    -machine "$machine,accel=$ACCEL" -cpu "$cpu"
+    -smp "$S_CPUS" -m "$S_MEMORY_MB"
+    -drive "if=pflash,format=raw,unit=0,readonly=on,file=$FW_CODE"
+    -drive "if=pflash,format=raw,unit=1,file=$inst/uefi-vars.fd"
+    -drive "if=virtio,format=qcow2,file=$inst/disk.qcow2"
+    -drive "if=virtio,format=raw,readonly=on,file=$inst/seed.iso"
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$S_SSH_PORT-:22"
+    -device "virtio-net-pci,netdev=net0"
+    -device virtio-rng-pci
+    -display none -monitor none
+    -serial "file:$inst/console.log"
+    -pidfile "$inst/run/qemu.pid" -daemonize
+  )
+
+  if [ "$S_TPM" = swtpm ]; then
+    [ -d "$inst/tpm" ] || die "instance '$name' has no TPM state; it was not created with --tpm swtpm"
+    sock=$inst/run/swtpm.sock
+    [ ${#sock} -lt 100 ] ||
+      die "the path to this instance is too long for a socket ($sock); move the data directory with ENROLLEE_HOME"
+    swtpm socket --tpm2 --daemon --terminate \
+      --tpmstate "dir=$inst/tpm" \
+      --ctrl "type=unixio,path=$sock" \
+      --pid "file=$inst/run/swtpm.pid" \
+      --log "file=$inst/swtpm.log,level=1" || die "swtpm did not start; see $inst/swtpm.log"
+    for ((i = 0; i < 50; i++)); do
+      [ -S "$sock" ] && break
+      sleep 0.1
+    done
+    [ -S "$sock" ] || die "swtpm did not open its socket; see $inst/swtpm.log"
+    args+=(-chardev "socket,id=chrtpm,path=$sock"
+      -tpmdev "emulator,id=tpm0,chardev=chrtpm"
+      -device "$tpmdev,tpmdev=tpm0")
+  elif [ "$S_TPM" = passthrough ]; then
+    if holder=$(passthrough_holder "$S_TPM_DEVICE"); then
+      die "instance '$holder' is running with this host's TPM; stop it first"
+    fi
+    # QEMU wants a file it can write to in order to cancel a TPM command,
+    # and does not start without one. Drivers for TPM 2.0 chips often have
+    # no such file; /dev/null then means a command in flight is waited for
+    # instead of cancelled.
+    cancel=/sys/class/tpm/$(tpm_chip_of "$S_TPM_DEVICE")/device/cancel
+    [ -w "$cancel" ] || cancel=/dev/null
+    args+=(-tpmdev "passthrough,id=tpm0,path=$S_TPM_DEVICE,cancel-path=$cancel"
+      -device "$tpmdev,tpmdev=tpm0")
+  fi
+
+  if ! "$QEMU_BIN" "${args[@]}"; then
+    stop_swtpm "$name"
+    die "QEMU did not start (its message is above)"
+  fi
+  echo "Started '$name' (SSH on 127.0.0.1:$S_SSH_PORT)."
+  [ "$S_TPM" != passthrough ] || note "The guest has this host's TPM ($S_TPM_DEVICE)."
+  [ "$wait" = yes ] || return 0
+
+  note "Waiting for SSH..."
+  SECONDS=0
+  until ssh_quiet "$name" true 2>/dev/null; do
+    is_running "$name" || die "the VM exited while booting; see $inst/console.log"
+    [ "$SECONDS" -lt 300 ] || die "no SSH after 5 minutes; see $inst/console.log"
+    sleep 2
+  done
+
+  note "Waiting for first-boot setup to finish (a few minutes on the first start)..."
+  rc=0
+  ssh_quiet "$name" 'cloud-init status --wait >/dev/null 2>&1' || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "'$name' is ready. Try: $PROG preflight $name"
+  else
+    note "First-boot setup reported a problem:"
+    # Show the steps our own setup marked as failed; if there are none, the
+    # failure was earlier, in cloud-init itself.
+    ssh_quiet "$name" "grep '^FAILED' /var/log/$PROG-provision.log" >&2 2>/dev/null ||
+      ssh_quiet "$name" 'cloud-init status --long' >&2 || true
+    note "The full log is /var/log/$PROG-provision.log in the guest ($PROG ssh $name)."
+    exit 1
+  fi
+}
+
+stop_swtpm() { # name
+  local pid i
+  # swtpm ends by itself when QEMU disconnects; give it a moment first.
+  for ((i = 0; i < 20; i++)); do
+    pid=$(swtpm_pid "$1") || break
+    sleep 0.1
+  done
+  if pid=$(swtpm_pid "$1"); then kill "$pid" 2>/dev/null || true; fi
+  rm -f "$INSTANCES/$1/run/swtpm.pid" "$INSTANCES/$1/run/swtpm.sock"
+}
+
+cmd_stop() {
+  [ $# -ge 1 ] || die "usage: $PROG stop NAME [--force]"
+  local name=$1 force=${2:-} pid
+  check_name instance "$name"
+  load_settings "$name"
+  if ! pid=$(qemu_pid "$name"); then
+    stop_swtpm "$name"
+    echo "'$name' is not running."
+    return 0
+  fi
+  if [ "$force" = --force ]; then
+    kill "$pid"
+  else
+    ssh_quiet "$name" 'sudo systemctl poweroff' >/dev/null 2>&1 || true
+  fi
+  SECONDS=0
+  while kill -0 "$pid" 2>/dev/null; do
+    [ "$SECONDS" -lt 90 ] ||
+      die "'$name' has not shut down after 90 seconds; use: $PROG stop $name --force"
+    sleep 1
+  done
+  stop_swtpm "$name"
+  rm -f "$INSTANCES/$name/run/qemu.pid"
+  echo "Stopped '$name'."
+}
+
+cmd_ssh() {
+  [ $# -ge 1 ] || die "usage: $PROG ssh NAME [command...]"
+  local name=$1
+  shift
+  check_name instance "$name"
+  load_settings "$name"
+  is_running "$name" || die "instance '$name' is not running ($PROG start $name)"
+  set_ssh_opts "$name"
+  exec ssh "${SSH_OPTS[@]}" "$S_GUEST_USER@127.0.0.1" "$@"
+}
+
+cmd_ssh_config() {
+  [ $# -eq 1 ] || die "usage: $PROG ssh-config NAME"
+  check_name instance "$1"
+  load_settings "$1"
+  cat <<EOF
+Host $PROG-$1
+  HostName 127.0.0.1
+  Port $S_SSH_PORT
+  User $S_GUEST_USER
+  IdentityFile $INSTANCES/$1/ssh_key
+  IdentitiesOnly yes
+  UserKnownHostsFile $INSTANCES/$1/known_hosts
+  StrictHostKeyChecking accept-new
+EOF
+}
+
+cmd_preflight() {
+  [ $# -eq 1 ] || die "usage: $PROG preflight NAME"
+  cmd_ssh "$1" "$PROG-preflight"
+}
+
+cmd_list() {
+  local d name state found=no
+  printf '%-20s %-9s %-12s %s\n' NAME STATE TPM SSH
+  for d in "$INSTANCES"/*/; do
+    [ -f "$d/settings.env" ] || continue
+    found=yes
+    name=$(basename "$d")
+    load_settings "$name"
+    if is_running "$name"; then state=running; else state=stopped; fi
+    printf '%-20s %-9s %-12s %s\n' "$name" "$state" "$S_TPM" "127.0.0.1:$S_SSH_PORT"
+  done
+  [ "$found" = yes ] || note "(no instances; make one with: $PROG create NAME)"
+}
+
+cmd_snapshot() {
+  [ $# -eq 2 ] || die "usage: $PROG snapshot NAME SNAPSHOT"
+  local name=$1 snap=$2 inst=$INSTANCES/$1
+  check_name instance "$name"
+  check_name snapshot "$snap"
+  load_settings "$name"
+  need_stopped "$name"
+  [ ! -e "$inst/snapshots/$snap" ] || die "snapshot '$snap' already exists"
+  mkdir -p "$inst/snapshots/$snap"
+  # Disk, firmware variables and software TPM state are saved together:
+  # keys made in the guest only work with the TPM state they were made
+  # against. A host TPM given by passthrough cannot be saved.
+  qemu-img snapshot -c "$snap" "$inst/disk.qcow2"
+  cp "$inst/uefi-vars.fd" "$inst/snapshots/$snap/uefi-vars.fd"
+  if [ -d "$inst/tpm" ]; then cp -R "$inst/tpm" "$inst/snapshots/$snap/tpm"; fi
+  echo "Saved snapshot '$snap' of '$name'."
+  [ "$S_TPM" != passthrough ] || note "The host's TPM is not part of the snapshot."
+}
+
+cmd_restore() {
+  [ $# -eq 2 ] || die "usage: $PROG restore NAME SNAPSHOT"
+  local name=$1 snap=$2 inst=$INSTANCES/$1
+  check_name instance "$name"
+  check_name snapshot "$snap"
+  load_settings "$name"
+  need_stopped "$name"
+  [ -d "$inst/snapshots/$snap" ] || die "no snapshot '$snap' for '$name' ($PROG snapshots $name)"
+  qemu-img snapshot -a "$snap" "$inst/disk.qcow2"
+  cp "$inst/snapshots/$snap/uefi-vars.fd" "$inst/uefi-vars.fd"
+  if [ -d "$inst/snapshots/$snap/tpm" ]; then
+    rm -rf "$inst/tpm"
+    cp -R "$inst/snapshots/$snap/tpm" "$inst/tpm"
+  fi
+  echo "Restored '$name' to snapshot '$snap'."
+  [ "$S_TPM" != passthrough ] ||
+    note "The host's TPM was not rolled back: what the guest created in it since the snapshot is still there."
+}
+
+cmd_snapshots() {
+  [ $# -eq 1 ] || die "usage: $PROG snapshots NAME"
+  local d found=no
+  check_name instance "$1"
+  load_settings "$1"
+  for d in "$INSTANCES/$1/snapshots"/*/; do
+    [ -d "$d" ] || continue
+    found=yes
+    basename "$d"
+  done
+  [ "$found" = yes ] || note "(no snapshots)"
+}
+
+cmd_destroy() {
+  [ $# -ge 1 ] || die "usage: $PROG destroy NAME [--yes]"
+  local name=$1 answer
+  check_name instance "$name"
+  load_settings "$name"
+  if [ "${2:-}" != --yes ]; then
+    [ -t 0 ] || die "refusing to destroy '$name' without --yes when not at a terminal"
+    printf "Delete instance '%s', its disk, TPM state and snapshots? [y/N] " "$name"
+    read -r answer
+    case $answer in y | Y | yes) ;; *) die "not destroyed" ;; esac
+  fi
+  if is_running "$name"; then cmd_stop "$name" --force; fi
+  stop_swtpm "$name"
+  rm -rf "${INSTANCES:?}/$name"
+  echo "Destroyed '$name'."
+  [ "$S_TPM" != passthrough ] || note "Anything it created in the host's TPM is still there."
+}
+
+main() {
+  local cmd=${1:-help}
+  [ $# -eq 0 ] || shift
+  case $cmd in
+    doctor) cmd_doctor ;;
+    create) cmd_create "$@" ;;
+    start) cmd_start "$@" ;;
+    stop) cmd_stop "$@" ;;
+    ssh) cmd_ssh "$@" ;;
+    ssh-config) cmd_ssh_config "$@" ;;
+    preflight) cmd_preflight "$@" ;;
+    list | ls) cmd_list ;;
+    snapshot) cmd_snapshot "$@" ;;
+    restore) cmd_restore "$@" ;;
+    snapshots) cmd_snapshots "$@" ;;
+    destroy) cmd_destroy "$@" ;;
+    help | -h | --help) usage ;;
+    *)
+      usage >&2
+      die "unknown command: $cmd"
+      ;;
+  esac
+}
+
+main "$@"

@@ -1,0 +1,4 @@
+# Per-instance settings, disks, TPM state and SSH keys.
+/instances/
+# Downloaded base images.
+/cache/
