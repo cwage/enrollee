@@ -145,6 +145,9 @@ The tool should check these and say plainly which one is missing.
   When one is asked for, it is installed but not started or registered.
 - The CA's root is installed into the guest's trust store when the
   instance settings give one.
+- The guest's hosts file is left to the user, apart from the line for its
+  own hostname. A CA under test is often at a name that no DNS has, and
+  the line that gives it an address has to be there after a restart.
 - **Nothing enrolls on its own.** Enrollment is the thing being tested,
   so it is done by hand or by the user's own test script.
 - A preflight script in the guest: the TPM is visible and reports its

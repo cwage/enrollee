@@ -109,6 +109,9 @@ snapshot; see [The host's own TPM](#the-hosts-own-tpm).
 - `enrollee-preflight` checks that the TPM answers and its endorsement key
   certificates can be read, that each CA address resolves and answers,
   that the clock is synchronized, and that the clients are installed.
+- `/etc/hosts` is yours to add to. A line added there, such as the name of
+  a CA that no DNS has, stays across a stop and start. Only the line for
+  the guest's own hostname is kept up to date.
 - First-boot setup logs to `/var/log/enrollee-provision.log`.
 
 ## The TPM

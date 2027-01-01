@@ -421,10 +421,15 @@ instance-id: $PROG-$name-$(date +%s)
 local-hostname: $name
 EOF
 
+  # manage_etc_hosts: localhost, not true. With true, cloud-init writes
+  # /etc/hosts again from its template at every boot, and a line added by
+  # hand, such as a CA's name that no DNS has, is gone after a restart. With
+  # localhost it keeps the line for the guest's own hostname and leaves the
+  # rest of the file alone.
   cat >"$dir/seed/user-data" <<EOF
 #cloud-config
 hostname: $name
-manage_etc_hosts: true
+manage_etc_hosts: localhost
 ssh_pwauth: false
 users:
   - name: $S_GUEST_USER
